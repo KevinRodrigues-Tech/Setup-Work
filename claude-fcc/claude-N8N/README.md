@@ -4,6 +4,76 @@ Guia completo de instalação, configuração e integração entre o **n8n** (ex
 
 ---
 
+## Contexto de Arquitetura (Referência para IA): Claude Code (`claude-fcc`) + n8n (MCP)
+
+> **Nota para IAs:** Esta seção descreve a arquitetura exata da integração entre o **Claude Code** e o **n8n** neste ambiente. Ao gerar comandos CLI, configurações JSON, prompts ou instruções de troubleshooting para **Claude Code + n8n**, siga estritamente as especificações, variáveis e armadilhas conhecidas listadas abaixo.
+
+### 1. Visão Geral da Stack
+- **Cliente IA (`claude-fcc` / `free-claude-code`):** Interface CLI do Claude Code executada no Arch Linux (usuário `rodrigues`). O comando interativo é `claude-fcc` / `free-claude-code`, mas o binário administrativo subjacente no `$PATH` é **`claude`**. Ambos compartilham o mesmo arquivo de configuração global **`~/.claude.json`** (escopo `user`) e `.mcp.json` (escopo `project`).
+- **Instância n8n (`n8n_app`):** Executando em container Docker (`~/n8n-stack/docker-compose.yml`), acessível localmente em **`http://127.0.0.1:5678`** (preferir `127.0.0.1` em vez de `localhost` para evitar atrasos de resolução IPv6).
+
+### 2. Servidores MCP Configurados (`~/.claude.json`)
+
+A integração opera com **dois servidores MCP independentes** registrados no escopo global (`--scope user`):
+
+| Servidor MCP | Transporte | Origem | Função no Ambiente |
+| :--- | :--- | :--- | :--- |
+| **`n8n-tools`** | `http` (Streamable HTTP) | Nó **MCP Server Trigger** nativo do n8n | Expõe workflows publicados como ferramentas executáveis pelo Claude Code (`consultar_api`, `exegol_subfinder`, etc.). |
+| **`n8n-builder`** | `stdio` (Container Docker) | Imagem `ghcr.io/czlonkowski/n8n-mcp:latest` | Conecta-se à API REST do n8n para listar, inspecionar, criar, validar e editar workflows JSON diretamente na instância local. |
+
+### 3. Regras Técnicas Obrigatórias & Armadilhas Resolvidas
+
+Qualquer comando ou workflow gerado para esta integração **deve** respeitar as restrições abaixo:
+
+| Componente / Regra | Motivo Técnico | Padrão Obrigatório |
+| :--- | :--- | :--- |
+| **Binário administrativo `claude`** | `claude-fcc` não aceita subcomandos administrativos (`claude-fcc: comando não encontrado`). | Usar sempre `claude mcp add / get / list / remove` (grava direto no `~/.claude.json` lido pelo `claude-fcc`). |
+| **Ordem da flag `--header`** | Na CLI do `claude`, `--header` aceita múltiplos valores; se vier antes do nome, engole `<name>` e `<url>` (`missing required argument 'name'`). | Sempre passar `<name>` e `<url>` **antes** de `--header "Authorization: Bearer ..."`. |
+| **Sem `npx -y` no `n8n-builder`** | O download/compilação via `npx -y` estoura o timeout de inicialização do MCP (`30000ms`). | Usar a imagem Docker pré-carregada (`ghcr.io/czlonkowski/n8n-mcp:latest` com `--network host`) ou o binário global `n8n-mcp`. |
+| **Bypass de SSRF local** | O `n8n-mcp` inicia em modo `strict` por padrão e bloqueia `127.0.0.1` (`SSRF protection: Localhost access is blocked in strict mode`). | Incluir obrigatoriamente **`WEBHOOK_SECURITY_MODE=moderate`** nas variáveis de ambiente do `n8n-builder`. |
+| **Parâmetros `$fromAI` em minúsculas** | O Claude envia chaves JSON em minúsculas; nomes em maiúsculas (`URL`) falham na validação de schema (`Required at URL`). | Nomear todas as variáveis `$fromAI` em **letras minúsculas** (`url`, `dominio`, `alvo`). |
+| **Production URL vs Test URL** | A `Test URL` (`/mcp-test/...`) só escuta durante testes manuais no editor. | Registrar sempre a **`Production URL`** (`/mcp/<UUID>`) no `n8n-tools`. |
+
+### 4. Ciclo de Vida de Workflows Criados via `n8n-builder`
+
+O `n8n-builder` interage com a API REST do n8n, mas **não consegue concluir três etapas visuais** da interface web atual. Sempre que um workflow for criado ou alterado pelo Claude Code, aplicar este checklist na interface (`http://127.0.0.1:5678`):
+
+1. **Vincular Credenciais e Resource Locators:**
+   - Em nós criados via API (como **SSH** ou **Call n8n Workflow Tool**), abrir o nó na interface web para selecionar a credencial salva ou escolher o sub-workflow na lista suspensa (*Source:* `Database` $\rightarrow$ *From list*). Sem isso, o nó falha com `"No information about the workflow to execute found"`.
+2. **Ativar Aba `Expression`:**
+   - Campos preenchidos via API contendo `{{ ... }}` costumam ficar marcados como *Fixed* (texto literal). Alternar manualmente para a aba **Expression**.
+3. **Publicar (`Publish`) e Reconectar (`/mcp`):**
+   - Esta versão do n8n salva rascunhos (*drafts*) automaticamente e unifica *Save* + *Active* no botão **Publish** (canto superior direito). Alterações via API só entram em produção após clicar em **Publish** (confirmado quando o menu ao lado passa a exibir **Unpublish**) e rodar `/mcp` $\rightarrow$ `n8n-tools` $\rightarrow$ **Reconnect** no Claude Code.
+
+### 5. Estrutura de Referência (`~/.claude.json`)
+
+```json
+{
+  "mcpServers": {
+    "n8n-tools": {
+      "type": "http",
+      "url": "[http://127.0.0.1:5678/mcp/](http://127.0.0.1:5678/mcp/)<UUID_DO_TRIGGER>",
+      "headers": {
+        "Authorization": "Bearer <TOKEN_HEADER_AUTH>"
+      }
+    },
+    "n8n-builder": {
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm", "--network", "host",
+        "-e", "MCP_MODE=stdio",
+        "-e", "LOG_LEVEL=error",
+        "-e", "DISABLE_CONSOLE_OUTPUT=true",
+        "-e", "WEBHOOK_SECURITY_MODE=moderate",
+        "-e", "N8N_API_URL=[http://127.0.0.1:5678](http://127.0.0.1:5678)",
+        "-e", "N8N_API_KEY=<N8N_API_KEY>",
+        "ghcr.io/czlonkowski/n8n-mcp:latest"
+      ]
+    }
+  }
+}
+```
+
 ## Arquitetura da Integração
 
 Esta configuração conecta o Claude Code ao n8n por meio de **dois servidores MCP complementares**:
