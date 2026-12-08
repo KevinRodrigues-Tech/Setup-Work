@@ -4,6 +4,49 @@ Guia completo de instalação, configuração e integração entre o **n8n** (ex
 
 ---
 
+## Contexto de Arquitetura (Referência para IA): n8n + Exegol
+
+> **Nota para IAs:** Esta seção descreve a infraestrutura exata em operação neste ambiente. Ao gerar comandos, workflows JSON ou instruções de troubleshooting para **n8n + Exegol**, siga estritamente as especificações, caminhos e restrições abaixo.
+
+### 1. Visão Geral da Stack
+- **Sistema Operacional Host:** Arch Linux (usuário `rodrigues`).
+- **n8n (`n8n_app`):** Executando via Docker Compose (`~/n8n-stack/docker-compose.yml`), imagem `docker.n8n.io/n8nio/n8n:latest` (baseada em Alpine Linux), vinculado exclusivamente a `127.0.0.1:5678`, com banco PostgreSQL (`n8n_postgres`) e resolução de host via `extra_hosts: ["host.docker.internal:host-gateway"]`.
+- **Exegol (`exegol-geral`):** Container Docker ofensivo executado sob demanda (`docker start exegol-geral`).
+
+### 2. Modelo de Comunicação e Segurança (Sem `docker.sock`)
+Por decisão intencional de isolamento, **o `/var/run/docker.sock` NÃO é montado** dentro do container `n8n_app`. A integração funciona através de duas pontes controladas:
+
+1. **Ponte de Execução (SSH Restrito $\rightarrow$ `docker exec`):**
+   - O nó **SSH** do n8n conecta-se ao daemon `sshd` do host Arch Linux em `host.docker.internal:22` usando chave dedicada (`~/.ssh/n8n_exegol`, `ed25519`).
+   - A chave pública em `~/.ssh/authorized_keys` possui restrições explícitas (`no-port-forwarding,no-X11-forwarding,no-agent-forwarding`).
+   - Os comandos são disparados no host via `docker exec exegol-geral zsh -c '...'`.
+
+2. **Ponte de Arquivos (Volume Compartilhado Somente Leitura):**
+   - A pasta de workspaces do host (`~/.exegol/workspaces`) é montada no container `n8n_app` em `/exegol-workspaces:ro`.
+   - O workspace principal do container `exegol-geral` (`/workspace` interno) corresponde a `/exegol-workspaces/geral` dentro do n8n.
+
+### 3. Regras Técnicas Obrigatórias para Comandos no Exegol
+Qualquer comando executado pelo n8n dentro do Exegol **deve** respeitar estas quatro regras para não falhar:
+
+| Regra | Motivo Técnico | Padrão Obrigatório |
+| :--- | :--- | :--- |
+| **Exportar `PATH` do `asdf`** | Ferramentas Go/Python do Exegol (`subfinder`, `nuclei`, `httpx`, `naabu`) ficam em `/root/.asdf/shims` e o `docker exec` não carrega o `.zshrc`. | Iniciar todo comando com `export PATH="/root/.asdf/shims:/root/.asdf/bin:$PATH";` |
+| **Usar `zsh -c` (nunca `-ic`)** | O modo interativo (`-i`) sem TTY gera erros de `(eval):1: can't change option: zle` no `stderr`. | Usar sempre `docker exec exegol-geral zsh -c '...'` |
+| **Sanitizar inputs dinâmicos** | Evitar *command injection* quando argumentos vierem de webhooks ou agentes IA (`$fromAI`). | Limpar parâmetros com regex JS antes de interpolar no shell. |
+| **Saídas pesadas via arquivo** | Evitar truncamento ou estouro de `stdout` no SSH em scans longos (`nmap`, `nuclei`, `ffuf`). | Gravar JSON/JSONL em `/workspace/<projeto>/saida.json` e ler no n8n via nó **Read/Write Files from Disk** em `/exegol-workspaces/geral/<projeto>/saida.json`. |
+
+### 4. Padrão de Sub-Workflows no n8n
+- **Arquitetura Modular:** O nó **SSH** fica encapsulado dentro de sub-workflows dedicados por ferramenta (iniciados pelo gatilho **When Executed by Another Workflow**), nunca ligado diretamente a gatilhos externos.
+- **Modo Expression:** Em nós criados ou editados via API, campos contendo `{{ ... }}` devem estar obrigatoriamente na aba **Expression** (e não *Fixed*).
+- **Publicação (Publish):** Esta versão do n8n salva rascunhos automaticamente e unifica *Save* + *Active* no botão **Publish** no canto superior direito; alterações em rascunho não entram em produção até serem publicadas.
+- **Imagem Alpine no `n8n_app`:** Comandos de diagnóstico dentro do container do n8n devem usar utilitários nativos (ex.: `grep host.docker.internal /etc/hosts` em vez de `getent`).
+
+### 5. Template Validado de Comando SSH no n8n
+```bash
+docker exec exegol-geral zsh -c 'export PATH="/root/.asdf/shims:/root/.asdf/bin:$PATH"; subfinder -d "{{ $json.dominio.replace(/^https?:\/\//i, "").replace(/\/.*$/, "").replace(/[^a-zA-Z0-9.-]/g, "") }}" -silent | head -n 50'
+```
+---
+
 ## Arquitetura da Integração
 
 Esta configuração conecta o Claude Code ao n8n por meio de **dois servidores MCP complementares**:
