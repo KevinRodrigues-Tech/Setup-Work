@@ -1,0 +1,1 @@
+O FCC (Free Claude Code) atua como um proxy local que redireciona as requisições para provedores terceiros (NVIDIA NIM, OpenRouter, Groq, etc.). Como o recurso nativo de Artifacts exige autenticação oficial em um plano pago do claude.ai (api.anthropic.com/api/artifacts/mcp), o proxy bloqueia a chamada ou o provedor rejeita o formato.
