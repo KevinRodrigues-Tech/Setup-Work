@@ -13,19 +13,19 @@ A separação funciona em **quatro camadas independentes**:
 1. **Navegador Pessoal (`Zen Browser`):** Baseado em Gecko (Firefox), configurado como navegador padrão do sistema. Concentra e-mails, bancos, gerenciador de senhas e sessões autenticadas. Não expõe portas de depuração.
 2. **Browser Worker de IA (`Chromium-Agent`):** Instância dedicada do Chromium iniciada com perfil isolado e **Chrome DevTools Protocol (CDP)** ativo exclusivamente em loopback (`127.0.0.1:9222`).
 3. **Isolamento de Arquivos (Filesystem Sandbox):**
-   * **Linux:** Executado dentro do **Bubblewrap (`bwrap`)**, mascarando todo o `$HOME` real em RAM (`tmpfs`) e expondo apenas a pasta de perfil do agente e um diretório exclusivo de downloads (`~/Downloads/agent-sandbox`).
+   * **Linux:** Executado dentro do **Bubblewrap (`bwrap`)**, mascarando todo o `$HOME` e `/etc` em RAM (`tmpfs`), expondo apenas a pasta de perfil do agente (`~/.config/chromium-agent`), o diretório exclusivo de downloads (`~/Downloads/agent-sandbox`) e as políticas de rede em modo somente leitura.
    * **Windows:** Executado com `--user-data-dir` segregado, pasta de downloads dedicada e suporte opcional ao **Windows Sandbox (`.wsb`)** para tarefas não confiáveis.
 4. **Controle de Rede (*Default-Deny*):**
-   * Políticas nativas do Chromium (`URLBlocklist: ["*"]`) bloqueiam qualquer site por padrão, liberando apenas domínios e portas locais cadastrados na `URLAllowlist`, além de bloquear portas sensíveis (`22`, `3306`, `5432`, `6379`, `11434`, `27017`).
+   * Políticas nativas do Chromium (`URLBlocklist: ["*"]`) bloqueiam qualquer site por padrão, liberando apenas domínios e portas locais cadastrados na `URLAllowlist`, além de bloquear portas sensíveis (`22`, `25`, `3306`, `5432`, `6379`, `8080`, `11434`, `27017`).
    * **Linux:** Camada extra de filtragem em nível de socket via **Tinyproxy** (`127.0.0.1:8888`) gerenciado por `systemd --user`.
 
 ### 🔄 Como funciona o fluxo no dia a dia
 
-1. **Início da sessão:** Você abre seu terminal e executa `claude-web` (ou `claude-web --headless`). O wrapper verifica se a porta `127.0.0.1:9222` está ativa; se não estiver, sobe o `Chromium-Agent` em segundo plano e conecta o Claude Code via Playwright MCP.
+1. **Início da sessão:** Você abre seu terminal e executa `claude-web` (ou `claude-web --headless`). O wrapper verifica se a porta `127.0.0.1:9222` está ativa; se não estiver, sobe o `Chromium-Agent` desacoplado em segundo plano e conecta o Claude Code via Playwright MCP.
 2. **Trabalho sem interrupção:** No Linux (Hyprland), a janela abre silenciosamente no **Workspace 9** sem roubar o foco do terminal. No Windows, permanece em uma **Área de Trabalho Virtual** separada. Com as flags anti-throttling ativas, o navegador mantém performance total mesmo oculto.
 3. **Liberação sob demanda:** Precisa que o agente acesse uma documentação ou servidor local novo? Basta rodar `agent-allow add docs.astro.build` ou `agent-allow add localhost:4321` no terminal.
-4. **Inspeção rápida:** Pressione `SUPER + A` (Linux) ou `Win + Ctrl + Seta` (Windows) para visualizar o que o agente está clicando em tempo real e volte imediatamente para o terminal.
-5. **Limpeza instantânea:** Ao terminar uma tarefa ou trocar de contexto, execute `agent-browser reset` (ou `SUPER + SHIFT + A` no Linux) para encerrar o processo, apagar cookies/sessões e subir uma instância limpa.
+4. **Inspeção rápida:** Pressione `SUPER + \` (Linux) ou `Win + Ctrl + Seta` (Windows) para visualizar o que o agente está fazendo em tempo real e pressione o mesmo atalho novamente para retornar ao terminal.
+5. **Limpeza instantânea:** Ao terminar uma tarefa ou trocar de contexto, execute `agent-browser reset` (ou `SUPER + SHIFT + \` no Linux) para encerrar o processo, apagar cookies/sessões e subir uma instância limpa.
 
 ---
 
@@ -42,28 +42,21 @@ sudo pacman -S --needed chromium bubblewrap tinyproxy lua curl python jq
 Garante que links clicados em aplicativos ou abertos por CLIs (como `gh` ou fluxos OAuth) nunca abram na janela dos agentes:
 
 ```bash
-# Verifique o nome exato do .desktop instalado (ex: zen.desktop ou zen-browser.desktop)
 ls /usr/share/applications/ | grep -i zen
 
-# Defina como padrão do sistema e do shell
 xdg-settings set default-web-browser zen.desktop
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 echo 'export BROWSER="zen-browser"' >> ~/.bashrc
 source ~/.bashrc
 ```
-*(Caso utilize Zsh, substitua `~/.bashrc` por `~/.zshrc`).*
 
 ### Passo 2.3: Configurar flags do Chromium (`~/.config/chromium-flags.conf`)
 
-Ativa **Wayland nativo**, **aceleração por GPU**, bloqueia popups de chaveiro do sistema e impede que o Chromium reduza a velocidade de abas ocultas em outro workspace:
+Ativa IME no Wayland, bloqueia popups de chaveiro do sistema e impede que o Chromium reduza a velocidade de abas ocultas em outro workspace:
 
 ```bash
 cat << 'EOF' > ~/.config/chromium-flags.conf
---ozone-platform-hint=auto
 --enable-wayland-ime
---ignore-gpu-blocklist
---enable-gpu-rasterization
---enable-zero-copy
 --no-first-run
 --no-default-browser-check
 --disable-sync
@@ -74,13 +67,11 @@ cat << 'EOF' > ~/.config/chromium-flags.conf
 EOF
 ```
 
-### Passo 2.4: Criar políticas de rede e diretório de montagem
+### Passo 2.4: Criar políticas de rede (`~/.config/chromium-agent-policy.json`)
 
-Cria o ponto de montagem vazio no host (para não afetar outras instâncias) e a política *default-deny* que será injetada dentro do Bubblewrap:
+Define a política *default-deny* que será montada virtualmente dentro do `/etc/chromium/policies/managed/agent-policy.json` da sandbox:
 
 ```bash
-sudo mkdir -p /etc/chromium/policies/managed
-
 cat << 'EOF' > ~/.config/chromium-agent-policy.json
 {
   "URLBlocklist": [
@@ -163,7 +154,7 @@ systemctl --user enable --now tinyproxy-agent.service
 ```bash
 mkdir -p ~/.local/bin ~/Downloads/agent-sandbox
 
-# 1. Launcher isolado com Bubblewrap
+# 1. Launcher isolado com Bubblewrap + SwiftShader + CDP 9222
 cat << 'EOF' > ~/.local/bin/agent-browser
 #!/usr/bin/env bash
 
@@ -171,71 +162,148 @@ PROFILE_DIR="$HOME/.config/chromium-agent"
 SANDBOX_DOWNLOADS="$HOME/Downloads/agent-sandbox"
 FLAGS_FILE="$HOME/.config/chromium-flags.conf"
 POLICY_FILE="$HOME/.config/chromium-agent-policy.json"
+LOG_FILE="/tmp/chromium-agent.log"
 PORT="9222"
 
-RUNTIME_DIR="/run/user/$(id -u)"
-WAYLAND_NAME="${WAYLAND_DISPLAY:-wayland-1}"
-WAYLAND_SOCKET="${XDG_RUNTIME_DIR:-$RUNTIME_DIR}/$WAYLAND_NAME"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+WAYLAND_NAME="${WAYLAND_DISPLAY:-}"
+
+if [[ -z "$WAYLAND_NAME" ]]; then
+  for sock in "$RUNTIME_DIR"/wayland-*; do
+    if [[ -S "$sock" && "$sock" != *.lock ]]; then
+      WAYLAND_NAME="$(basename "$sock")"
+      break
+    fi
+  done
+fi
+WAYLAND_NAME="${WAYLAND_NAME:-wayland-1}"
 
 stop_agent() {
-  pkill -f "$PROFILE_DIR" 2>/dev/null || true
+  pkill -f "user-data-dir=$PROFILE_DIR" 2>/dev/null || true
   for _ in {1..30}; do
-    pgrep -f "$PROFILE_DIR" >/dev/null 2>&1 || break
+    pgrep -f "user-data-dir=$PROFILE_DIR" >/dev/null 2>&1 || break
     sleep 0.1
   done
 }
 
-start_agent() {
-  mkdir -p "$PROFILE_DIR" "$SANDBOX_DOWNLOADS"
-
+run_bwrap() {
+  local mode="${1:-}"
+  local fg="${2:-false}"
   local mode_flag=()
-  if [[ "${1:-}" == "headless" ]]; then
+  local ozone_platform="wayland"
+
+  if [[ "$mode" == "headless" ]]; then
     mode_flag=(--headless=new)
+  elif [[ "$mode" == "x11" ]]; then
+    ozone_platform="x11"
   fi
 
-  bwrap \
-    --ro-bind /usr /usr \
-    --symlink usr/lib /lib \
-    --symlink usr/lib /lib64 \
-    --symlink usr/bin /bin \
-    --symlink usr/bin /sbin \
-    --ro-bind /etc /etc \
-    --ro-bind /sys /sys \
-    --proc /proc \
-    --dev /dev \
-    --dev-bind /dev/dri /dev/dri \
-    --tmpfs /tmp \
-    --tmpfs /run \
-    --dir "$RUNTIME_DIR" \
-    --ro-bind-try "$WAYLAND_SOCKET" "$RUNTIME_DIR/$WAYLAND_NAME" \
-    --tmpfs "$HOME" \
-    --dir "$HOME/.config" \
-    --bind "$PROFILE_DIR" "$PROFILE_DIR" \
-    --bind "$SANDBOX_DOWNLOADS" "$HOME/Downloads" \
-    --ro-bind-try "$FLAGS_FILE" "$FLAGS_FILE" \
-    --ro-bind-try "$POLICY_FILE" /etc/chromium/policies/managed/agent-policy.json \
-    --unshare-pid \
-    --unshare-ipc \
-    --unshare-uts \
-    --die-with-parent \
-    --setenv XDG_RUNTIME_DIR "$RUNTIME_DIR" \
-    --setenv WAYLAND_DISPLAY "$WAYLAND_NAME" \
-    --setenv HOME "$HOME" \
-    -- \
-    chromium \
-      --user-data-dir="$PROFILE_DIR" \
-      --remote-debugging-port="$PORT" \
-      --remote-debugging-address=127.0.0.1 \
-      --proxy-server="[http://127.0.0.1:8888](http://127.0.0.1:8888)" \
-      --proxy-bypass-list="localhost;127.0.0.1" \
-      --class="Chromium-Agent" \
-      "${mode_flag[@]}" >/dev/null 2>&1 &
+  mkdir -p "$PROFILE_DIR" "$SANDBOX_DOWNLOADS"
+
+  local etc_binds=()
+  for item in /etc/*; do
+    [[ "$item" == "/etc/chromium" ]] && continue
+    etc_binds+=(--ro-bind-try "$item" "$item")
+  done
+
+  local wayland_binds=()
+  for sock in "$RUNTIME_DIR"/wayland-*; do
+    [[ -S "$sock" ]] && wayland_binds+=(--ro-bind-try "$sock" "$sock")
+  done
+
+  local x11_binds=()
+  [[ -d /tmp/.X11-unix ]] && x11_binds+=(--ro-bind-try /tmp/.X11-unix /tmp/.X11-unix)
+  [[ -n "${XAUTHORITY:-}" && -f "$XAUTHORITY" ]] && x11_binds+=(--ro-bind-try "$XAUTHORITY" "$XAUTHORITY")
+
+  local cmd=(
+    bwrap
+      --ro-bind /usr /usr
+      --symlink usr/lib /lib
+      --symlink usr/lib /lib64
+      --symlink usr/bin /bin
+      --symlink usr/bin /sbin
+      --tmpfs /etc
+      "${etc_binds[@]}"
+      --ro-bind /sys /sys
+      --ro-bind-try /var/cache/fontconfig /var/cache/fontconfig
+      --proc /proc
+      --dev /dev
+      --dev-bind-try /dev/dri /dev/dri
+      --tmpfs /tmp
+      --tmpfs /run
+      --ro-bind-try /run/udev /run/udev
+      --dir "$RUNTIME_DIR"
+      "${wayland_binds[@]}"
+      "${x11_binds[@]}"
+      --tmpfs "$HOME"
+      --dir "$HOME/.config"
+      --bind "$PROFILE_DIR" "$PROFILE_DIR"
+      --bind "$SANDBOX_DOWNLOADS" "$HOME/Downloads"
+      --ro-bind-try "$FLAGS_FILE" "$FLAGS_FILE"
+      --ro-bind-try "$POLICY_FILE" /etc/chromium/policies/managed/agent-policy.json
+      --unshare-pid
+      --unshare-ipc
+      --unshare-uts
+      --setenv XDG_RUNTIME_DIR "$RUNTIME_DIR"
+      --setenv WAYLAND_DISPLAY "$WAYLAND_NAME"
+      --setenv DISPLAY "${DISPLAY:-:0}"
+      --setenv XAUTHORITY "${XAUTHORITY:-}"
+      --setenv HOME "$HOME"
+      --
+      chromium
+        --no-sandbox
+        --disable-gpu
+        --disable-gpu-compositing
+        --use-gl=angle
+        --use-angle=swiftshader
+        --ozone-platform="$ozone_platform"
+        --user-data-dir="$PROFILE_DIR"
+        --remote-debugging-port="$PORT"
+        --remote-debugging-address=127.0.0.1
+        --proxy-server="[http://127.0.0.1:8888](http://127.0.0.1:8888)"
+        --proxy-bypass-list="localhost;127.0.0.1"
+        --class="Chromium-Agent"
+        "${mode_flag[@]}"
+  )
+
+  if [[ "$fg" == "true" ]]; then
+    "${cmd[@]}"
+  else
+    : > "$LOG_FILE"
+    nohup "${cmd[@]}" </dev/null >"$LOG_FILE" 2>&1 &
+    disown 2>/dev/null || true
+  fi
+}
+
+start_and_verify() {
+  run_bwrap "${1:-}" false
+
+  for _ in {1..30}; do
+    if curl -sf "[http://127.0.0.1](http://127.0.0.1):$PORT/json/version" >/dev/null 2>&1; then
+      echo "Chromium-Agent ativo na porta $PORT."
+      return 0
+    fi
+    sleep 0.2
+  done
+
+  echo "Erro: o Chromium-Agent não respondeu na porta $PORT. Log:" >&2
+  cat "$LOG_FILE" >&2
+  return 1
 }
 
 case "${1:-}" in
+  debug)
+    echo "Iniciando Chromium Worker em modo DEBUG (Wayland: $WAYLAND_NAME)..."
+    run_bwrap "" true
+    ;;
   headless)
     echo "Iniciando Chromium Worker isolado (headless) na porta $PORT..."
-    start_agent headless
+    start_and_verify headless
+    ;;
+  x11)
+    stop_agent
+    echo "Iniciando Chromium Worker via XWayland na porta $PORT..."
+    start_and_verify x11
     ;;
   clean)
     stop_agent
@@ -245,14 +313,13 @@ case "${1:-}" in
   reset|restart)
     stop_agent
     rm -rf "$PROFILE_DIR"
-    start_agent "${2:-}"
-    echo "Chromium Worker isolado limpo e reiniciado na porta $PORT."
+    start_and_verify "${2:-}"
     command -v notify-send >/dev/null 2>&1 && \
       notify-send -a "Chromium-Agent" "Sandbox reiniciada" "Sessão limpa ativa na porta $PORT."
     ;;
   *)
     echo "Iniciando Chromium Worker isolado com interface na porta $PORT..."
-    start_agent
+    start_and_verify
     ;;
 esac
 EOF
@@ -397,25 +464,28 @@ chmod +x ~/.local/bin/agent-browser ~/.local/bin/agent-allow ~/.local/bin/claude
 
 ### Passo 2.7: Regras e atalhos Lua no Hyprland (`~/.config/hypr/chromium-agent.lua`)
 
-Envia o `Chromium-Agent` automaticamente para o **workspace 9** sem roubar foco e cria os atalhos `SUPER + A` (alternar ida/volta) e `SUPER + SHIFT + A` (reset limpo):
+Envia o `Chromium-Agent` automaticamente para o **workspace 9** sem roubar foco e cria os atalhos `SUPER + \` (alternar ida/volta) e `SUPER + SHIFT + \` (reset limpo):
 
 ```bash
 cat << 'EOF' > ~/.config/hypr/chromium-agent.lua
-local home = os.getenv("HOME")
+hl.config({
+    binds = {
+        workspace_back_and_forth = true,
+    },
+})
 
-local cmds = {
-  "keyword windowrulev2 workspace 9 silent, class:^(Chromium-Agent)$",
-  "keyword windowrulev2 noinitialfocus, class:^(Chromium-Agent)$",
-  "keyword binds:workspace_back_and_forth true",
-  "keyword bind SUPER, A, workspace, 9",
-  "keyword bind SUPER SHIFT, A, exec, " .. home .. "/.local/bin/agent-browser reset",
-}
+hl.window_rule({
+    name = "chromium-agent-ws9",
+    match = { class = "^(Chromium-Agent|chromium)$" },
+    workspace = "9 silent",
+    no_initial_focus = true,
+})
 
-os.execute("hyprctl --batch '" .. table.concat(cmds, " ; ") .. "'")
+hl.bind("SUPER + backslash", hl.dsp.focus({ workspace = 9 }))
+hl.bind("SUPER + SHIFT + backslash", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/agent-browser reset"))
 EOF
 
-echo 'exec = lua ~/.config/hypr/chromium-agent.lua' >> ~/.config/hypr/hyprland.conf
-hyprctl reload
+echo 'dofile(os.getenv("HOME") .. "/.config/hypr/chromium-agent.lua")' >> ~/.config/hypr/hyprland.lua
 ```
 
 ---
@@ -425,8 +495,6 @@ hyprctl reload
 No Windows, replicamos a mesma separação utilizando o **Zen Browser** como navegador padrão, o **Chromium** com diretório de perfil isolado na porta `127.0.0.1:9222` e **Políticas de Registro do Usuário (`HKCU\Software\Policies\Chromium`)** — que aplicam bloqueio *default-deny* sem exigir privilégios de Administrador a cada alteração e sem interferir no Zen Browser.
 
 ### Passo 3.1: Instalar Zen Browser e Chromium via Winget
-
-Abra o **PowerShell** e instale ambos os navegadores:
 
 ```powershell
 winget install --id Zen-Team.Zen-Browser -e
@@ -443,7 +511,6 @@ $SandboxDownloads = "$env:USERPROFILE\Downloads\agent-sandbox"
 
 New-Item -ItemType Directory -Force -Path $AgentBin, $ProfileDir, $SandboxDownloads | Out-Null
 
-# Adiciona ~/.local/bin ao PATH permanente do usuário
 $CurrentPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($CurrentPath -notlike "*$AgentBin*") {
     [Environment]::SetEnvironmentVariable("Path", "$CurrentPath;$AgentBin", "User")
@@ -451,8 +518,6 @@ if ($CurrentPath -notlike "*$AgentBin*") {
 ```
 
 ### Passo 3.3: Criar o gerenciador de políticas (`agent-allow.ps1`)
-
-Este script grava as regras `URLBlocklist`, `URLAllowlist` e `ExplicitlyBlockedPorts` diretamente no Registro do Chromium para o usuário atual (`HKCU`):
 
 ```powershell
 @'
@@ -567,11 +632,10 @@ if ($Action -eq "add") {
 }
 '@ | Set-Content -Path "$env:USERPROFILE\.local\bin\agent-allow.ps1" -Encoding UTF8
 
-# Inicializa as políticas padrão no Registro
 powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.local\bin\agent-allow.ps1" init
 ```
 
-### Passo 3.4: Criar o launcher `agent-browser.ps1` e o wrapper `claude-web.ps1`
+### Passo 3.4: Criar `agent-browser.ps1`, `claude-web.ps1` e wrappers `.cmd`
 
 ```powershell
 # 1. Launcher do Chromium-Agent isolado na porta 9222
@@ -611,7 +675,6 @@ function Stop-AgentBrowser {
 function Start-AgentBrowser([bool]$IsHeadless) {
     New-Item -ItemType Directory -Force -Path $ProfileDir, $DownloadsDir | Out-Null
 
-    # Configura pasta de downloads isolada nas preferências do perfil
     $DefaultPrefDir = "$ProfileDir\Default"
     $PrefFile = "$DefaultPrefDir\Preferences"
     if (-not (Test-Path $PrefFile)) {
@@ -705,13 +768,8 @@ if (-not $IsRunning) {
 
 & claude @ClaudeArgs
 '@ | Set-Content -Path "$env:USERPROFILE\.local\bin\claude-web.ps1" -Encoding UTF8
-```
 
-### Passo 3.5: Criar wrappers `.cmd` para chamar direto no Terminal / CMD / PowerShell
-
-Permite digitar `claude-web`, `agent-browser` e `agent-allow` diretamente sem precisar escrever `.ps1`:
-
-```powershell
+# 3. Wrappers .cmd para chamada direta
 '@echo off
 powershell -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\.local\bin\agent-browser.ps1" %*' |
   Set-Content -Path "$env:USERPROFILE\.local\bin\agent-browser.cmd" -Encoding ASCII
@@ -725,25 +783,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\.local\bin\cl
   Set-Content -Path "$env:USERPROFILE\.local\bin\claude-web.cmd" -Encoding ASCII
 ```
 
-### Passo 3.6: Isolamento de Workspace no Windows
-
-* **Áreas de Trabalho Virtuais (Nativo):** Pressione `Win + Ctrl + D` para criar uma segunda Área de Trabalho dedicada ao `Chromium-Agent` e alterne instantaneamente entre seu terminal e o navegador usando `Win + Ctrl + Seta Esquerda/Direita`.
-* **Windows Sandbox (Opcional — Isolamento Máximo):** Para executar agentes em páginas desconhecidas sem expor o sistema host, habilite o recurso **Área Restrita do Windows** (`Enable-WindowsOptionalFeature -FeatureName "Containers-DisposableClientVM" -All -Online`) e rode o Chromium dentro de uma VM descartável que apaga tudo ao fechar.
-
 ---
 
 ## 🤖 4. Conectando os Agentes de IA (Linux & Windows)
 
 ### Claude Code (Playwright MCP)
 
-Registre o servidor MCP global do Playwright apontando para o endpoint CDP ativo em `127.0.0.1:9222`:
-
 ```bash
 claude mcp add --transport stdio --scope user playwright -- \
   npx -y @playwright/mcp@latest --cdp-endpoint [http://127.0.0.1:9222](http://127.0.0.1:9222)
 ```
 
-Ou declare diretamente no arquivo `~/.claude.json` (Linux) / `%USERPROFILE%\.claude.json` (Windows):
+Ou declare diretamente em `~/.claude.json` (Linux) / `%USERPROFILE%\.claude.json` (Windows):
 
 ```json
 {
@@ -761,11 +812,6 @@ Ou declare diretamente no arquivo `~/.claude.json` (Linux) / `%USERPROFILE%\.cla
 }
 ```
 
-### Outros Agentes (OpenBot, Open Interpreter, OpenDevin / OpenHands)
-
-* **Execução nativa no host (Linux/Windows):** Aponte o cliente CDP ou biblioteca de automação para `http://127.0.0.1:9222`.
-* **Execução dentro de container Docker (ex.: OpenDevin / OpenHands):** Adicione `--add-host=host.docker.internal:host-gateway` ao rodar o container e configure o endpoint do navegador como `http://host.docker.internal:9222`.
-
 ---
 
 ## ⚡ 5. Cheat Sheet: Comandos e Atalhos Diários
@@ -774,20 +820,55 @@ Ou declare diretamente no arquivo `~/.claude.json` (Linux) / `%USERPROFILE%\.cla
 | :--- | :--- | :--- |
 | **Iniciar Claude Code + Browser Worker** | `claude-web` | `claude-web` |
 | **Iniciar em modo invisível (Headless)** | `claude-web --headless` | `claude-web --headless` |
-| **Subir apenas o Chromium-Agent** | `agent-browser` | `agent-browser` |
-| **Resetar perfil/cookies e reiniciar** | `agent-browser reset` ou `SUPER + SHIFT + A` | `agent-browser reset` |
+| **Subir apenas o Chromium-Agent** | `agent-browser` (ou `agent-browser x11`) | `agent-browser` |
+| **Resetar perfil/cookies e reiniciar** | `agent-browser reset` ou `SUPER + SHIFT + \` | `agent-browser reset` |
 | **Encerrar e limpar perfil** | `agent-browser clean` | `agent-browser clean` |
 | **Liberar novo site ou porta local** | `agent-allow add docs.astro.build` | `agent-allow add docs.astro.build` |
 | **Remover site da allowlist** | `agent-allow rm docs.astro.build` | `agent-allow rm docs.astro.build` |
 | **Listar sites permitidos** | `agent-allow list` | `agent-allow list` |
-| **Alternar para tela do agente** | `SUPER + A` (Workspace 9) | `Win + Ctrl + Seta Esquerda/Direita` |
+| **Alternar ida/volta para tela do agente** | `SUPER + \` (Workspace 9) | `Win + Ctrl + Seta Esquerda/Direita` |
 
 ---
 
-## 🔍 6. Checklist de Auditoria e Validação
+## 📦 6. Gerenciamento via Dotfiles (Chezmoi & GNU Stow)
 
-- [ ] **Endpoint CDP ativo:** `curl -s http://127.0.0.1:9222/json/version` retorna o JSON com `"Browser"` e `"webSocketDebuggerUrl"`.
-- [ ] **Política Default-Deny aplicada:** Acessar `chrome://policy` no `Chromium-Agent` exibe `URLBlocklist` (`*`), `URLAllowlist` e `ExplicitlyBlockedPorts` com status `OK`.
-- [ ] **Bloqueio de sites não autorizados:** Tentar navegar para `https://google.com` dentro do `Chromium-Agent` retorna `ERR_BLOCKED_BY_ADMINISTRATOR` (ou `403 Filtered` via Tinyproxy no Linux).
-- [ ] **Isolamento de arquivos (Linux):** Abrir `file:///home/` dentro do `Chromium-Agent` exibe apenas `.config` (perfil/flags) e `Downloads` (`~/Downloads/agent-sandbox`), ocultando `.ssh`, `.gnupg` e o perfil do Zen Browser.
-- [ ] **Navegador padrão preservado:** Clicar em qualquer link externo no terminal ou em outros apps abre exclusivamente no **Zen Browser**.
+### Opção A: Chezmoi (Multiplataforma — Linux & Windows)
+
+```text
+dotfiles/
+├── .chezmoiignore
+├── dot_config/
+│   ├── chromium-flags.conf
+│   ├── chromium-agent-policy.json
+│   ├── tinyproxy-allowlist
+│   ├── tinyproxy-agent.conf.tmpl
+│   ├── hypr/
+│   │   └── chromium-agent.lua.tmpl
+│   └── systemd/
+│       └── user/
+│           └── tinyproxy-agent.service
+├── dot_local/
+│   └── bin/
+│       ├── executable_agent-browser
+│       ├── executable_agent-allow
+│       ├── executable_claude-web
+│       ├── agent-browser.ps1
+│       ├── agent-allow.ps1
+│       ├── claude-web.ps1
+│       ├── agent-browser.cmd
+│       ├── agent-allow.cmd
+│       └── claude-web.cmd
+├── run_onchange_after_linux-setup.sh.tmpl
+└── run_onchange_after_windows-setup.ps1.tmpl
+```
+
+```bash
+chezmoi apply -v
+```
+
+### Opção B: GNU Stow (Linux via Symlinks)
+
+```bash
+chmod +x scripts/post-stow-linux.sh
+./scripts/post-stow-linux.sh
+```
